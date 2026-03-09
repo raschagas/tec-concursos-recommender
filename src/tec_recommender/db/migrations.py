@@ -66,9 +66,10 @@ CREATE TABLE IF NOT EXISTS config (
 
 
 def run_migrations(db_path: str) -> None:
-    """Create all tables if they don't exist."""
+    """Create all tables if they don't exist. Enable WAL mode for concurrent access."""
     conn = sqlite3.connect(db_path)
     try:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA_SQL)
         conn.commit()
     finally:

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import logging
+import os
+import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from threading import Thread
+from threading import Lock, Thread
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Security
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import APIKeyHeader
 
 from tec_recommender.config import Config
 from tec_recommender.db.repository import Repository
@@ -38,8 +42,31 @@ logger = logging.getLogger(__name__)
 config = Config.load()
 repo = Repository(config.database_path)
 
-# Track running scrape jobs
-_scrape_jobs: dict[str, str] = {}
+# --- API Key auth ---
+
+_API_KEY = os.environ.get("API_KEY", "").strip()
+_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+async def verify_api_key(key: str | None = Security(_api_key_header)):
+    """Validate API key if one is configured. No-op when API_KEY is unset (dev mode)."""
+    if _API_KEY and key != _API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+
+# --- Scrape job tracking (bounded LRU) ---
+
+_MAX_SCRAPE_JOBS = 100
+_scrape_jobs: OrderedDict[str, str] = OrderedDict()
+_scrape_lock = Lock()
+_scrape_running = False
+
+
+def _track_job(job_id: str, status: str) -> None:
+    with _scrape_lock:
+        _scrape_jobs[job_id] = status
+        while len(_scrape_jobs) > _MAX_SCRAPE_JOBS:
+            _scrape_jobs.popitem(last=False)
 
 
 @asynccontextmanager
@@ -55,14 +82,21 @@ app = FastAPI(
     title="TEC Concursos Recommender",
     version="0.1.0",
     lifespan=lifespan,
+    dependencies=[Depends(verify_api_key)],
 )
+
+_cors_origins = [
+    o.strip()
+    for o in os.environ.get("CORS_ORIGINS", "http://localhost:3000").split(",")
+    if o.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT"],
+    allow_headers=["X-API-Key", "Content-Type"],
 )
 
 
@@ -81,16 +115,26 @@ def health():
 @app.post("/api/v1/scrape", response_model=ScrapeResponse)
 def trigger_scrape():
     """Trigger an immediate progress scrape in a background thread."""
+    global _scrape_running
+    with _scrape_lock:
+        if _scrape_running:
+            raise HTTPException(409, "A scrape is already running")
+        _scrape_running = True
+
     job_id = str(uuid.uuid4())
-    _scrape_jobs[job_id] = "running"
+    _track_job(job_id, "running")
 
     def _run():
+        global _scrape_running
         try:
             scrape_progress(config, repo)
-            _scrape_jobs[job_id] = "completed"
+            _track_job(job_id, "completed")
         except Exception as exc:
             logger.exception("Scrape job %s failed", job_id)
-            _scrape_jobs[job_id] = f"error: {exc}"
+            _track_job(job_id, f"error: {exc}")
+        finally:
+            with _scrape_lock:
+                _scrape_running = False
 
     Thread(target=_run, daemon=True).start()
     return ScrapeResponse(job_id=job_id, status="started")

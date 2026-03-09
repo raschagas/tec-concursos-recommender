@@ -9,6 +9,7 @@ services:
       - "8100:8100"
     volumes:
       - ./data:/data
+      - ~/.local/bin/claude:/usr/local/bin/claude:ro
     env_file:
       - .env
     environment:

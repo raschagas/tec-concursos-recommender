@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import stat
 import time
 from pathlib import Path
 
@@ -71,6 +73,11 @@ class BrowserHarness:
                 self.cookies_path.write_text(
                     json.dumps(cookies, indent=2), encoding="utf-8"
                 )
+                # Restrict cookie file to owner only
+                try:
+                    os.chmod(self.cookies_path, stat.S_IRUSR | stat.S_IWUSR)
+                except OSError:
+                    pass
                 logger.info("Saved %d cookies to %s", len(cookies), self.cookies_path.name)
             except Exception:
                 logger.warning("Failed to save cookies")
